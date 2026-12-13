@@ -91,6 +91,7 @@ jobs:
       uses: actions/checkout@v5
       with:
         fetch-depth: 0
+        filter: blob:none
         submodules: recursive
     - name: Checkout workflows repo
       uses: actions/checkout@v5
@@ -98,7 +99,7 @@ jobs:
         repository: ${{ job.workflow_repository }}
         ref: ${{ job.workflow_sha }}
         path: .gtnh-workflows
-        fetch-depth: 0
+        fetch-depth: 1
     - name: Keep the workflow's own files out of git status
       # GTNHGradle takes the mod's version from git, and these untracked paths would make it end in -dirty
       run: printf '%s\n' /.gtnh-workflows/ /server.log >> .git/info/exclude
