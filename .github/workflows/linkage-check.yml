@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DAXXL_REPOSITORY: Alexdoru/DreamAssemblerXXL
-  BYTESEARCH_REPOSITORY: Alexdoru/ByteSearch
+  DAXXL_REPOSITORY: GTNewHorizons/DreamAssemblerXXL
+  BYTESEARCH_REPOSITORY: GTNewHorizons/ByteSearch
   # Empty: use the ByteSearch version that wrote the index (toolVersion in its info JSON).
   BYTESEARCH_VERSION: ""
   BYTESEARCH_COMMENT: "true"
