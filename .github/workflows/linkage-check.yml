@@ -226,7 +226,7 @@ jobs:
           echo "FAILURE_DESC=ByteSearch couldn't run" >> "$GITHUB_ENV"
           cd "$RUNNER_TEMP/bytesearch"
           args=(check-linkage --index index/gtnh-daily.bsindex --new "$NEW_JAR" --config bytesearch-gtnh.json --fail-on never --no-log
-            --format markdown --output report.md --format json --output report.json)
+            --format markdown --output report.md --format json --output report.json --format text --output report.txt)
           if [[ -n "${OLD_JAR:-}" ]]; then args+=(--old "$OLD_JAR"); fi
           if [[ -f repo-bytesearch.json ]]; then args+=(--config repo-bytesearch.json); fi
           if [[ "$BYTESEARCH_MIXINS" == true ]]; then args+=(--mixins); fi
@@ -294,6 +294,7 @@ jobs:
           path: |
             ${{ runner.temp }}/bytesearch/report.json
             ${{ runner.temp }}/bytesearch/report.md
+            ${{ runner.temp }}/bytesearch/report.txt
           if-no-files-found: ignore
 
       # Infrastructure problems (no index, unreadable index, download failures) are an error, not a PR failure.
