@@ -1,0 +1,304 @@
+name: ByteSearch
+
+# Checks that a pull request doesn't break the other mods of the GTNH pack: runs ByteSearch check-linkage on the PR's jar
+# against the index published by the latest successful DreamAssemblerXXL daily build.
+#
+# Runs on workflow_run, in the default branch's context, so it can post a status and a comment even for PRs from forks.
+# It never checks out or runs PR code: it only downloads the jars that "Build and test" built.
+on:
+  workflow_run:
+    workflows: ["Build and test"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  statuses: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+env:
+  DAXXL_REPOSITORY: Alexdoru/DreamAssemblerXXL
+  BYTESEARCH_REPOSITORY: Alexdoru/ByteSearch
+  # Empty: use the ByteSearch version that wrote the index (toolVersion in its info JSON).
+  BYTESEARCH_VERSION: ""
+  BYTESEARCH_COMMENT: "true"
+  BYTESEARCH_MIXINS: "true"
+  BYTESEARCH_REFLECTION: "true"
+  BYTESEARCH_ANNOTATIONS: "true"
+  STATUS_CONTEXT: LinkageCheck
+  REPORT_MARKER: "<!-- bytesearch-report -->"
+
+jobs:
+  check-linkage:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      BUILD_RUN_ID: ${{ github.event.workflow_run.id }}
+      BUILD_WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+      BUILD_LIBS_ARTIFACT: ${{ github.repository_id }}-build-libs
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Find the pull request
+        env:
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          echo "FAILURE_DESC=Could not find the pull request" >> "$GITHUB_ENV"
+          pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" \
+            --jq "([.[] | select(.head.sha == \"$HEAD_SHA\")] | first) // first // empty")
+          if [[ -z "$pr" ]]; then
+            echo "::error::No open pull request for $HEAD_OWNER:$HEAD_BRANCH"
+            exit 1
+          fi
+          {
+            echo "PR_NUMBER=$(jq -r .number <<< "$pr")"
+            echo "BASE_REF=$(jq -r .base.ref <<< "$pr")"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bytesearch"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Checking linkage against the latest GTNH daily…" -f target_url="$RUN_URL"
+
+      - name: Download the PR's jar
+        run: |
+          set -euo pipefail
+          echo "FAILURE_DESC=Could not get the PR's jar" >> "$GITHUB_ENV"
+          dir="$RUNNER_TEMP/bytesearch/pr"
+          gh run download "$BUILD_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$BUILD_LIBS_ARTIFACT" --dir "$dir"
+          mapfile -t jars < <(find "$dir" -maxdepth 1 -name '*.jar' -regextype posix-extended \
+            ! -regex '.*-(dev|dev-preshadow|preshadow|sources|api|javadoc)\.jar' | sort)
+          if (( ${#jars[@]} != 1 )); then
+            echo "::error::Expected one jar without a classifier in $BUILD_LIBS_ARTIFACT, found: ${jars[*]:-none}"
+            exit 1
+          fi
+          echo "NEW_JAR=${jars[0]}" >> "$GITHUB_ENV"
+
+      # The base branch's build is the baseline (--old). It's cached by base commit, so later pushes and other PRs on the
+      # same base reuse it, and it outlives the build's artifact as long as the cache is used.
+      - name: Find the base branch build
+        id: base
+        run: |
+          set -euo pipefail
+          base=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$BUILD_WORKFLOW_ID/runs" \
+            -f branch="$BASE_REF" -f event=push -f status=success -f per_page=1 \
+            --jq '.workflow_runs[0] // empty | "\(.id) \(.head_sha)"')
+          if [[ -n "$base" ]]; then
+            read -r run_id sha <<< "$base"
+            echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No successful push build on $BASE_REF; the version in the daily build is the baseline."
+          fi
+
+      - name: Restore the base branch jar
+        id: base-cache
+        if: steps.base.outputs.sha != ''
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/bytesearch/base
+          key: bytesearch-base-${{ github.repository_id }}-${{ steps.base.outputs.sha }}
+
+      - name: Download the base branch jar
+        id: base-download
+        if: steps.base.outputs.sha != '' && steps.base-cache.outputs.cache-hit != 'true'
+        env:
+          BASE_RUN_ID: ${{ steps.base.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/bytesearch/base"
+          download="$RUNNER_TEMP/bytesearch/base-download"
+          if ! gh run download "$BASE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$BUILD_LIBS_ARTIFACT" --dir "$download"; then
+            echo "::notice::The base branch build's artifact is no longer available; the version in the daily build is the baseline."
+            exit 0
+          fi
+          mapfile -t jars < <(find "$download" -maxdepth 1 -name '*.jar' -regextype posix-extended \
+            ! -regex '.*-(dev|dev-preshadow|preshadow|sources|api|javadoc)\.jar' | sort)
+          if (( ${#jars[@]} != 1 )); then
+            echo "::notice::Expected one jar without a classifier in the base build, found: ${jars[*]:-none}; using the daily build's version."
+            exit 0
+          fi
+          mkdir -p "$dir"
+          mv "${jars[0]}" "$dir/"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save the base branch jar
+        if: steps.base-download.outputs.found == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/bytesearch/base
+          key: bytesearch-base-${{ github.repository_id }}-${{ steps.base.outputs.sha }}
+
+      - name: Use the base branch jar
+        if: steps.base.outputs.sha != ''
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -euo pipefail
+          jar=$(find "$RUNNER_TEMP/bytesearch/base" -maxdepth 1 -name '*.jar' 2>/dev/null | sed -n 1p)
+          if [[ -n "$jar" ]]; then
+            echo "OLD_JAR=$jar" >> "$GITHUB_ENV"
+            echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+          fi
+
+      # Only successful daily runs are used: failed and cancelled ones (including days without changes) never are.
+      # A successful run may lack the index if its ByteSearch steps failed, so look back a few runs.
+      - name: Find the latest daily build index
+        id: index
+        env:
+          GH_TOKEN: ${{ secrets.BYTESEARCH_INDEX_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          echo "FAILURE_DESC=ByteSearch index unavailable" >> "$GITHUB_ENV"
+          runs=$(gh api --method GET "repos/$DAXXL_REPOSITORY/actions/workflows/daily-modpack-build.yml/runs" \
+            -f branch=master -f status=success -f per_page=10 --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')
+          while read -r run_id sha; do
+            [[ -n "$run_id" ]] || continue
+            artifact=$(gh api "repos/$DAXXL_REPOSITORY/actions/runs/$run_id/artifacts" \
+              --jq '.artifacts[] | select(.name == "bytesearch-index" and (.expired | not)) | .id')
+            if [[ -n "$artifact" ]]; then
+              echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+              echo "INDEX_RUN_ID=$run_id" >> "$GITHUB_ENV"
+              echo "INDEX_SHA=$sha" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done <<< "$runs"
+          echo "::error::None of the last 10 successful daily builds of $DAXXL_REPOSITORY has a bytesearch-index artifact"
+          exit 1
+
+      - name: Restore the index
+        id: index-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/bytesearch/index
+          key: bytesearch-index-${{ steps.index.outputs.run_id }}
+
+      - name: Download the index
+        id: index-download
+        if: steps.index-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BYTESEARCH_INDEX_TOKEN || github.token }}
+        run: |
+          gh run download "$INDEX_RUN_ID" --repo "$DAXXL_REPOSITORY" --name bytesearch-index --dir "$RUNNER_TEMP/bytesearch/index"
+
+      - name: Save the index
+        if: steps.index-download.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/bytesearch/index
+          key: bytesearch-index-${{ steps.index.outputs.run_id }}
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Get ByteSearch and its configs
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bytesearch"
+          info=index/gtnh-daily-index.json
+          echo "$(jq -r .sha256 "$info")  index/gtnh-daily.bsindex" | sha256sum --check
+          version="${BYTESEARCH_VERSION:-$(jq -r .toolVersion "$info")}"
+          curl -fsSL --retry 3 -o bytesearch.jar \
+            "https://github.com/$BYTESEARCH_REPOSITORY/releases/download/$version/bytesearch-$version-all.jar"
+          # The GTNH config of the commit the index was built from.
+          curl -fsSL --retry 3 -o bytesearch-gtnh.json \
+            "https://raw.githubusercontent.com/$DAXXL_REPOSITORY/$INDEX_SHA/bytesearch/bytesearch-gtnh.json"
+          # The repository's own config, from the base branch: a PR can't silence its own findings.
+          if gh api --method GET -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/bytesearch.json" \
+              -f ref="$BASE_REF" > repo-bytesearch.json 2>/dev/null; then
+            echo "Using bytesearch.json from $BASE_REF"
+          else
+            rm -f repo-bytesearch.json
+          fi
+
+      - name: Check linkage
+        run: |
+          set -uo pipefail
+          echo "FAILURE_DESC=ByteSearch couldn't run" >> "$GITHUB_ENV"
+          cd "$RUNNER_TEMP/bytesearch"
+          args=(check-linkage --index index/gtnh-daily.bsindex --new "$NEW_JAR" --config bytesearch-gtnh.json --fail-on never --no-log
+            --format markdown --output report.md --format json --output report.json)
+          if [[ -n "${OLD_JAR:-}" ]]; then args+=(--old "$OLD_JAR"); fi
+          if [[ -f repo-bytesearch.json ]]; then args+=(--config repo-bytesearch.json); fi
+          if [[ "$BYTESEARCH_MIXINS" == true ]]; then args+=(--mixins); fi
+          if [[ "$BYTESEARCH_REFLECTION" == true ]]; then args+=(--reflection); fi
+          if [[ "$BYTESEARCH_ANNOTATIONS" == true ]]; then args+=(--annotations); fi
+          java -jar bytesearch.jar "${args[@]}"
+
+      - name: Report
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bytesearch"
+          errors=$(jq '.counts.errors' report.json)
+          warnings=$(jq '.counts.warnings' report.json)
+          mods=$(jq '[.findings[] | select(.severity == "ERROR" and (.preexisting | not) and (.ignored | not)) | .consumerArtifact] | unique | length' report.json)
+          plural() { if (( $1 == 1 )); then echo "$1 $2"; else echo "$1 $2s"; fi; }
+
+          daily_url="https://github.com/$DAXXL_REPOSITORY/actions/runs/$INDEX_RUN_ID"
+          label=$(jq -r '.label // "GTNH daily"' index/gtnh-daily-index.json)
+          if [[ -n "${OLD_JAR:-}" ]]; then
+            baseline="the \`$BASE_REF\` build of ${BASE_SHA:0:7}"
+          else
+            baseline="the version in the daily build (no \`$BASE_REF\` build available)"
+          fi
+          context_line="\`$(basename "$NEW_JAR")\` (${HEAD_SHA:0:7}) checked against [$label]($daily_url), compared with $baseline. [See report]($RUN_URL)"
+          { cat report.md; echo; echo "---"; echo "$context_line"; } >> "$GITHUB_STEP_SUMMARY"
+
+          if (( errors > 0 )); then
+            state=failure
+            description="$(plural "$mods" mod) broken: $(plural "$errors" error), $(plural "$warnings" warning)"
+          elif (( warnings > 0 )); then
+            state=success
+            description="Passed with $(plural "$warnings" warning)"
+          else
+            state=success
+            description="No linkage problems"
+          fi
+
+          # A short comment only while there are errors: replaced on each push that still has errors (so it shows up as new
+          # in the PR feed), deleted once they're all fixed. The full report is in the workflow run's summary.
+          if [[ "$BYTESEARCH_COMMENT" == true ]]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$REPORT_MARKER\"))) | .id" > old-comments.txt
+            while read -r comment_id; do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id"
+            done < old-comments.txt
+            if (( errors > 0 )); then
+              {
+                echo "$REPORT_MARKER"
+                echo "### $STATUS_CONTEXT: :x: $(plural "$errors" error), $(plural "$warnings" warning)"
+                echo
+                echo "$context_line"
+              } > comment.md
+              gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@comment.md > /dev/null
+            fi
+          fi
+
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
+            -f description="$description" -f target_url="$RUN_URL"
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bytesearch-report
+          path: |
+            ${{ runner.temp }}/bytesearch/report.json
+            ${{ runner.temp }}/bytesearch/report.md
+          if-no-files-found: ignore
+
+      # Infrastructure problems (no index, unreadable index, download failures) are an error, not a PR failure.
+      - name: Report that the check couldn't run
+        if: failure()
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=error -f context="$STATUS_CONTEXT" \
+            -f description="${FAILURE_DESC:-ByteSearch check could not run}" -f target_url="$RUN_URL"
