@@ -14,6 +14,8 @@ on:
         required: false
       MODRINTH_TOKEN:
         required: false
+      BYTESEARCH_INDEX_DISPATCH_TOKEN:
+        required: false
     inputs:
       workspace:
         description: 'setupCIWorkspace/setupDecompWorkspace'
@@ -94,6 +96,7 @@ jobs:
       # Continue on error in the following steps to make sure releases still get made even if one of the methods fails
 
       - name: Release under current tag
+        id: release
         run: |
           PRERELEASE_FLAG=""
           # DreamAssemblerXXL unfortunately breaks if prereleases are tagged as such on GitHub, so we only check for
@@ -143,3 +146,14 @@ jobs:
         env:
           CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
         if: ${{ env.SNAPSHOT != 'true' && env.PRERELEASE != 'true' }}
+
+      # Adds this release to the ByteSearch index used by the mods' PR linkage checks (GTNewHorizons/ByteSearch-Index).
+      # BYTESEARCH_INDEX_DISPATCH_TOKEN may only start workflows of ByteSearch-Index; without it this step does nothing.
+      - name: Trigger ByteSearch index rebuild
+        if: ${{ steps.release.outcome == 'success' && env.SNAPSHOT != 'true' && env.PRERELEASE != 'true' && env.BYTESEARCH_TOKEN != '' }}
+        continue-on-error: true
+        env:
+          BYTESEARCH_TOKEN: ${{ secrets.BYTESEARCH_INDEX_DISPATCH_TOKEN }}
+        run: |
+          GH_TOKEN="$BYTESEARCH_TOKEN" gh workflow run rebuild-index.yml -R GTNewHorizons/ByteSearch-Index \
+            -f mode=release -f repository="$GITHUB_REPOSITORY" -f tag="$RELEASE_VERSION"
