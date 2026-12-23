@@ -463,8 +463,9 @@ jobs:
 
   # ByteSearch linkage check: reports code in the other mods of the GTNH pack that a pull request breaks at runtime
   # (missing methods, fields or classes, broken mixins, ...), against the latest index of GTNewHorizons/ByteSearch-Index.
-  # Its result is the LinkageCheck commit status. It never fails the workflow (continue-on-error), so the workflows that
-  # wait for "Build and test" to succeed aren't affected by it.
+  # The job fails when the PR adds linkage errors (warnings don't fail it), or the check couldn't run, so it can be a
+  # required check; the LinkageCheck commit status says which. It never fails the workflow (continue-on-error), so the workflows that wait
+  # for "Build and test" to succeed aren't affected by it.
   linkage-check:
     name: Linkage Check
     needs: build-and-test
@@ -669,6 +670,7 @@ jobs:
         java -jar bytesearch.jar "${args[@]}"
 
     - name: Report
+      id: report
       run: |
         set -euo pipefail
         cd "$WORK"
@@ -721,11 +723,9 @@ jobs:
           description="No linkage problems"
         fi
 
+        echo "errors=$errors" >> "$GITHUB_OUTPUT"
+        echo "description=$description" >> "$GITHUB_OUTPUT"
         if [[ "$CAN_PUBLISH" != true ]]; then
-          if (( errors > 0 )); then
-            echo "::error::$description. See the job summary for the report."
-            exit 1
-          fi
           exit 0
         fi
 
@@ -752,6 +752,14 @@ jobs:
         gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
           -f description="$description" -f target_url="$RUN_URL" > /dev/null
 
+    - name: Fail on linkage errors
+      if: steps.report.outputs.errors != '' && steps.report.outputs.errors != '0'
+      env:
+        DESCRIPTION: ${{ steps.report.outputs.description }}
+      run: |
+        echo "::error::$DESCRIPTION. See the job summary for the report."
+        exit 1
+
     - name: Keep the reports
       if: always()
       uses: actions/upload-artifact@v7
@@ -764,9 +772,10 @@ jobs:
         retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
         if-no-files-found: ignore
 
-    # Infrastructure problems (no index, unreadable index, download failures) are an error, not a PR failure.
+    # Infrastructure problems (no index, unreadable index, download failures): the LinkageCheck status is an error,
+    # not a failure. When the Report step succeeded, the status is already the check's result.
     - name: Report that the check could not run
-      if: failure() && env.CAN_PUBLISH == 'true'
+      if: failure() && env.CAN_PUBLISH == 'true' && steps.report.outcome != 'success'
       run: |
         gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=error -f context="$STATUS_CONTEXT" \
           -f description="${FAILURE_DESC:-The linkage check could not run}" -f target_url="$RUN_URL"
