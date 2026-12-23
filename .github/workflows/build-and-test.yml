@@ -516,11 +516,16 @@ jobs:
           fi
           echo "${jars[0]}"
         }
+        # Never fails: the token can be read-only even when CAN_PUBLISH is true, e.g. for Dependabot PRs.
+        post_status() {
+          [[ "$CAN_PUBLISH" == true ]] || return 0
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$1" -f context="$STATUS_CONTEXT" \
+            -f description="$2" -f target_url="$RUN_URL" > /dev/null ||
+            echo "::warning::Couldn't set the $STATUS_CONTEXT status to $1"
+        }
         EOF
-        if [[ "$CAN_PUBLISH" == true ]]; then
-          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context="$STATUS_CONTEXT" \
-            -f description="Checking linkage against the latest GTNH index…" -f target_url="$RUN_URL" > /dev/null
-        fi
+        source "$work/lib.sh"
+        post_status pending "Checking linkage against the latest GTNH index…"
 
     - name: Download the PR's jars
       id: pr-artifact
@@ -680,16 +685,14 @@ jobs:
       run: |
         set -euo pipefail
         cd "$WORK"
+        source lib.sh
         plural() { if (( $1 == 1 )); then echo "$1 $2"; else echo "$1 $2s"; fi; }
         index_url="$GITHUB_SERVER_URL/$BYTESEARCH_INDEX_REPOSITORY/releases/tag/$INDEX_TAG"
         label=$(jq -r '.label // "GTNH"' index/gtnh-index.json)
 
         if [[ "${IN_PACK:-}" != true ]]; then
           echo "\`$MOD_NAME\` isn't in [$label]($index_url), so no other mod of the pack can be broken by it." >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$CAN_PUBLISH" == true ]]; then
-            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=success -f context="$STATUS_CONTEXT" \
-              -f description="Not in the GTNH pack: nothing to check" -f target_url="$RUN_URL" > /dev/null
-          fi
+          post_status success "Not in the GTNH pack: nothing to check"
           exit 0
         fi
 
@@ -734,14 +737,19 @@ jobs:
         if [[ "$CAN_PUBLISH" != true ]]; then
           exit 0
         fi
+        post_status "$state" "$description"
 
         # A short comment only while there are errors or warnings: replaced on each push that still has some (so it shows up
         # as new in the PR feed), deleted once they're all fixed. The full report is in the workflow run's summary.
         if [[ "$BYTESEARCH_COMMENT" == true ]]; then
-          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$REPORT_MARKER\"))) | .id" > old-comments.txt
+          if ! gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$REPORT_MARKER\"))) | .id" > old-comments.txt; then
+            echo "::warning::Couldn't list the PR's comments; not updating the linkage comment"
+            exit 0
+          fi
           while read -r comment_id; do
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" ||
+              echo "::warning::Couldn't delete the previous linkage comment $comment_id"
           done < old-comments.txt
           if (( errors + warnings > 0 )); then
             if (( errors > 0 )); then icon=":x:"; else icon=":warning:"; fi
@@ -752,12 +760,10 @@ jobs:
               echo "$context_line"
               if [[ -n "$wait_note" ]]; then echo; echo "$wait_note"; fi
             } > comment.md
-            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@comment.md > /dev/null
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@comment.md > /dev/null ||
+              echo "::warning::Couldn't post the linkage comment"
           fi
         fi
-
-        gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
-          -f description="$description" -f target_url="$RUN_URL" > /dev/null
 
     - name: Fail on linkage errors
       if: steps.report.outputs.errors != '' && steps.report.outputs.errors != '0'
@@ -794,11 +800,11 @@ jobs:
           index) description="ByteSearch index unavailable" ;;
           java|bytesearch) description="Could not set up ByteSearch" ;;
           check) description="ByteSearch could not run" ;;
-          report) description="Could not publish the linkage report" ;;
+          report) description="Could not create the linkage report" ;;
           *) description="The linkage check could not run" ;;
         esac
         if [[ "$JOB_STATUS" == cancelled ]]; then
           description="The linkage check was cancelled or timed out"
         fi
-        gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=error -f context="$STATUS_CONTEXT" \
-          -f description="$description" -f target_url="$RUN_URL"
+        source "$WORK/lib.sh"
+        post_status error "$description"
