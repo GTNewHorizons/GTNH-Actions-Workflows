@@ -455,3 +455,62 @@ jobs:
         path: ${{ steps.find-artifacts.outputs.file_9 }}
         retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
         archive: false
+
+  linkage-check:
+    name: Linkage Check
+    needs: build-and-test
+    if: vars.BYTESEARCH_LINKAGE_ENABLED == 'true' && github.event_name == 'pull_request' && !github.event.repository.private
+    runs-on: ubuntu-26.04
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    steps:
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: 25
+
+    - name: Check linkage against the latest GTNH index
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        BUILD_LIBS: ${{ github.repository_id }}-build-libs
+        BYTESEARCH_VERSION: '0.2'
+        BYTESEARCH_SHA256: 5eecd88593aa6d87ebd235057623287b233a35f32d95d32e7c718ab67e5e9615
+      run: |
+        workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)
+        base=$(gh run list -R "$GITHUB_REPOSITORY" -w "$workflow" --event push --status success --commit "$BASE_SHA" \
+          --branch "$GITHUB_BASE_REF" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+        [[ -n "$base" ]] || { echo "::warning::No successful build for $BASE_SHA"; exit 1; }
+
+        runtime_jar() {
+          gh run download "$1" -R "$GITHUB_REPOSITORY" --name "$BUILD_LIBS" --dir "$2"
+          mapfile -d '' jars < <(find "$2" -regextype posix-extended -maxdepth 1 -type f -name '*.jar' \
+            ! -regex '.*-(dev|dev-preshadow|preshadow|sources|api2?|javadoc|processor|forgePatches|tests?)\.jar' -print0)
+          [[ ${#jars[@]} == 1 ]] || { echo "::warning::Expected one runtime JAR in $2"; exit 1; }
+          mv "${jars[0]}" "$2.jar"
+        }
+        runtime_jar "$base" old
+        runtime_jar "$GITHUB_RUN_ID" new
+
+        tag=$(gh release view -R GTNewHorizons/ByteSearch-Index --json tagName --jq .tagName)
+        gh release download "$tag" -R GTNewHorizons/ByteSearch-Index -p gtnh.bsindex -p gtnh-index.json -p bytesearch-gtnh.json
+        echo "$(jq -r .sha256 gtnh-index.json)  gtnh.bsindex" | sha256sum --check
+        curl -fsSL --retry 3 -o bytesearch.jar \
+          "https://github.com/GTNewHorizons/ByteSearch/releases/download/$BYTESEARCH_VERSION/bytesearch-$BYTESEARCH_VERSION-all.jar"
+        echo "$BYTESEARCH_SHA256  bytesearch.jar" | sha256sum --check
+
+        echo "ByteSearch index $tag, base $BASE_SHA" >> "$GITHUB_STEP_SUMMARY"
+        java -jar bytesearch.jar check-linkage --index gtnh.bsindex --target "${GITHUB_REPOSITORY#*/}" \
+          --old old.jar --new new.jar --config bytesearch-gtnh.json --mixins --reflection --annotations \
+          --fail-on error --no-log --format markdown --output report.md
+
+    - name: Summarize linkage
+      if: "!cancelled()"
+      run: |
+        if [[ -s report.md ]]; then
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "Linkage not evaluated. See the failed step for details." >> "$GITHUB_STEP_SUMMARY"
+        fi
