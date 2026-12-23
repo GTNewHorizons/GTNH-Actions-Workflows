@@ -663,6 +663,11 @@ jobs:
           -p gtnh.bsindex -p gtnh-index.json -p gtnh.metadata.json -p bytesearch-gtnh.json
         echo "$(jq -r .sha256 "$dir/gtnh-index.json")  $dir/gtnh.bsindex" | sha256sum --check
         echo "INDEX_TAG=$tag" >> "$GITHUB_ENV"
+        # Otherwise unusable metadata would look like a mod that isn't in the pack, and pass the check.
+        if ! jq -e '.artifacts | type == "array" and length > 0 and all(.[]; .name | type == "string")' "$dir/gtnh.metadata.json" > /dev/null; then
+          echo "::error::gtnh.metadata.json of $tag is missing or malformed"
+          exit 1
+        fi
         if jq -e --arg mod "$MOD_NAME" 'any(.artifacts[]; .name == $mod)' "$dir/gtnh.metadata.json" > /dev/null; then
           echo "IN_PACK=true" >> "$GITHUB_ENV"
         else
