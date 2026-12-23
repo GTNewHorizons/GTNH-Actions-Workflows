@@ -729,18 +729,19 @@ jobs:
           exit 0
         fi
 
-        # A short comment only while there are errors: replaced on each push that still has errors (so it shows up as new
-        # in the PR feed), deleted once they're all fixed. The full report is in the workflow run's summary.
+        # A short comment only while there are errors or warnings: replaced on each push that still has some (so it shows up
+        # as new in the PR feed), deleted once they're all fixed. The full report is in the workflow run's summary.
         if [[ "$BYTESEARCH_COMMENT" == true ]]; then
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
             --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$REPORT_MARKER\"))) | .id" > old-comments.txt
           while read -r comment_id; do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id"
           done < old-comments.txt
-          if (( errors > 0 )); then
+          if (( errors + warnings > 0 )); then
+            if (( errors > 0 )); then icon=":x:"; else icon=":warning:"; fi
             {
               echo "$REPORT_MARKER"
-              echo "### $STATUS_CONTEXT: :x: $(plural "$errors" error), $(plural "$warnings" warning)"
+              echo "### $STATUS_CONTEXT: $icon $(plural "$errors" error), $(plural "$warnings" warning)"
               echo
               echo "$context_line"
               if [[ -n "$wait_note" ]]; then echo; echo "$wait_note"; fi
