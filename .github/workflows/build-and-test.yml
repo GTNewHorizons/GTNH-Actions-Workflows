@@ -668,7 +668,7 @@ jobs:
         echo "FAILURE_DESC=ByteSearch could not run" >> "$GITHUB_ENV"
         cd "$WORK"
         args=(check-linkage --index index/gtnh.bsindex --target "$MOD_NAME" --new "$NEW_JAR" --config index/bytesearch-gtnh.json
-          --fail-on never --no-log --format markdown --output report.md --format json --output report.json --format text --output report.txt)
+          --fail-on never --format markdown --output report.md --format json --output report.json --format text --output report.txt)
         if [[ -n "${OLD_JAR:-}" ]]; then args+=(--old "$OLD_JAR"); fi
         if [[ -f repo-bytesearch.json ]]; then args+=(--config repo-bytesearch.json); fi
         if [[ "$BYTESEARCH_MIXINS" == true ]]; then args+=(--mixins); fi
