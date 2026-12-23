@@ -14,7 +14,7 @@ on:
         required: false
       MODRINTH_TOKEN:
         required: false
-      BYTESEARCH_INDEX_DISPATCH_TOKEN:
+      BYTESEARCH_APP_KEY:
         required: false
     inputs:
       workspace:
@@ -30,6 +30,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-26.04
+    outputs:
+      stable-release: ${{ steps.release.outcome == 'success' && env.SNAPSHOT != 'true' && env.PRERELEASE != 'true' }}
     env:
       VERSION: ${{ github.ref_name }}
       RELEASE_VERSION: ${{ github.ref_name }}
@@ -147,13 +149,27 @@ jobs:
           CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
         if: ${{ env.SNAPSHOT != 'true' && env.PRERELEASE != 'true' }}
 
-      # Adds this release to the ByteSearch index used by the mods' PR linkage checks (GTNewHorizons/ByteSearch-Index).
-      # BYTESEARCH_INDEX_DISPATCH_TOKEN may only start workflows of ByteSearch-Index; without it this step does nothing.
+  dispatch-index:
+    needs: build
+    if: >-
+      vars.BYTESEARCH_INDEX_ENABLED == 'true' && needs.build.outputs.stable-release == 'true' &&
+      github.repository_owner == 'GTNewHorizons' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-26.04
+    permissions: {}
+    continue-on-error: true
+    steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.BYTESEARCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BYTESEARCH_APP_KEY }}
+          owner: GTNewHorizons
+          repositories: ByteSearch-Index
+          permission-actions: write
+
       - name: Trigger ByteSearch index rebuild
-        if: ${{ steps.release.outcome == 'success' && env.SNAPSHOT != 'true' && env.PRERELEASE != 'true' && env.BYTESEARCH_TOKEN != '' }}
-        continue-on-error: true
         env:
-          BYTESEARCH_TOKEN: ${{ secrets.BYTESEARCH_INDEX_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
-          GH_TOKEN="$BYTESEARCH_TOKEN" gh workflow run rebuild-index.yml -R GTNewHorizons/ByteSearch-Index \
-            -f mode=release -f repository="$GITHUB_REPOSITORY" -f tag="$RELEASE_VERSION"
+          gh workflow run rebuild-index.yml -R GTNewHorizons/ByteSearch-Index \
+            -f mode=release -f repository="$GITHUB_REPOSITORY" -f tag="$GITHUB_REF_NAME"
