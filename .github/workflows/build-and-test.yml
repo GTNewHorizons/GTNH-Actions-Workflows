@@ -523,17 +523,19 @@ jobs:
         fi
 
     - name: Download the PR's jars
+      id: pr-artifact
       uses: actions/download-artifact@v8
       with:
         name: ${{ github.repository_id }}-build-libs
         path: ${{ runner.temp }}/bytesearch/pr
 
     - name: Select the PR's jar
+      id: pr-jar
       run: |
         set -euo pipefail
-        echo "FAILURE_DESC=Could not get the PR's jar" >> "$GITHUB_ENV"
         source "$WORK/lib.sh"
-        echo "NEW_JAR=$(runtime_jar "$WORK/pr")" >> "$GITHUB_ENV"
+        jar=$(runtime_jar "$WORK/pr")
+        echo "NEW_JAR=$jar" >> "$GITHUB_ENV"
 
     # The baseline (--old) is the jar of the latest successful push build of the base branch: what the PR is merged into.
     - name: Find the base branch build
@@ -590,11 +592,13 @@ jobs:
         key: bytesearch-base-${{ github.repository_id }}-${{ steps.base.outputs.sha }}
 
     - name: Use the base branch jar
+      id: base-jar
       if: steps.base.outputs.sha != ''
       env:
         BASE_SHA: ${{ steps.base.outputs.sha }}
       run: |
         set -euo pipefail
+        mkdir -p "$WORK/base"
         jar=$(find "$WORK/base" -maxdepth 1 -name '*.jar' 2>/dev/null | sed -n 1p)
         if [[ -n "$jar" ]]; then
           echo "OLD_JAR=$jar" >> "$GITHUB_ENV"
@@ -623,9 +627,9 @@ jobs:
         done
 
     - name: Download the index
+      id: index
       run: |
         set -euo pipefail
-        echo "FAILURE_DESC=ByteSearch index unavailable" >> "$GITHUB_ENV"
         tag=$(gh release view --repo "$BYTESEARCH_INDEX_REPOSITORY" --json tagName --jq .tagName)
         dir="$WORK/index"
         gh release download "$tag" --repo "$BYTESEARCH_INDEX_REPOSITORY" --dir "$dir" \
@@ -639,6 +643,7 @@ jobs:
         fi
 
     - name: Set up Java
+      id: java
       if: env.IN_PACK == 'true'
       uses: actions/setup-java@v5
       with:
@@ -646,6 +651,7 @@ jobs:
         java-version: 26
 
     - name: Get ByteSearch
+      id: bytesearch
       if: env.IN_PACK == 'true'
       run: |
         set -euo pipefail
@@ -655,10 +661,10 @@ jobs:
         echo "$BYTESEARCH_SHA256  bytesearch.jar" | sha256sum --check
 
     - name: Check linkage
+      id: check
       if: env.IN_PACK == 'true'
       run: |
         set -uo pipefail
-        echo "FAILURE_DESC=ByteSearch could not run" >> "$GITHUB_ENV"
         cd "$WORK"
         # The config published with the index is the only one: the same for every repository.
         args=(check-linkage --index index/gtnh.bsindex --target "$MOD_NAME" --new "$NEW_JAR" --config index/bytesearch-gtnh.json
@@ -776,7 +782,23 @@ jobs:
     # Infrastructure problems (no index, unreadable index, download failures): the LinkageCheck status is an error,
     # not a failure. When the Report step succeeded, the status is already the check's result.
     - name: Report that the check could not run
-      if: failure() && env.CAN_PUBLISH == 'true' && steps.report.outcome != 'success'
+      if: (failure() || cancelled()) && env.CAN_PUBLISH == 'true' && steps.report.outcome != 'success'
+      env:
+        JOB_STATUS: ${{ job.status }}
+        STEPS: ${{ toJSON(steps) }}
       run: |
+        failed=$(jq -r '[to_entries[] | select(.value.outcome == "failure") | .key][0] // empty' <<< "$STEPS")
+        case "$failed" in
+          pr-artifact|pr-jar) description="Could not get the PR's jar" ;;
+          base|base-download|base-jar) description="Could not get the base branch jar" ;;
+          index) description="ByteSearch index unavailable" ;;
+          java|bytesearch) description="Could not set up ByteSearch" ;;
+          check) description="ByteSearch could not run" ;;
+          report) description="Could not publish the linkage report" ;;
+          *) description="The linkage check could not run" ;;
+        esac
+        if [[ "$JOB_STATUS" == cancelled ]]; then
+          description="The linkage check was cancelled or timed out"
+        fi
         gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=error -f context="$STATUS_CONTEXT" \
-          -f description="${FAILURE_DESC:-The linkage check could not run}" -f target_url="$RUN_URL"
+          -f description="$description" -f target_url="$RUN_URL"
