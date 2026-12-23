@@ -480,7 +480,6 @@ jobs:
       CAN_PUBLISH: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       BASE_REF: ${{ github.base_ref }}
-      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       # Mods are named after their repository in the index, as in DreamAssemblerXXL
       MOD_NAME: ${{ github.event.repository.name }}
       BUILD_LIBS: ${{ github.repository_id }}-build-libs
@@ -494,7 +493,7 @@ jobs:
       BYTESEARCH_REFLECTION: 'true'
       BYTESEARCH_ANNOTATIONS: 'true'
       # Minutes to wait for index builds still running, e.g. for a mod release made just before
-      BYTESEARCH_INDEX_WAIT: '20'
+      BYTESEARCH_INDEX_WAIT: '5'
       STATUS_CONTEXT: LinkageCheck
       REPORT_MARKER: '<!-- bytesearch-report -->'
     steps:
@@ -645,7 +644,7 @@ jobs:
         distribution: temurin
         java-version: 26
 
-    - name: Get ByteSearch and the repository's config
+    - name: Get ByteSearch
       if: env.IN_PACK == 'true'
       run: |
         set -euo pipefail
@@ -653,13 +652,6 @@ jobs:
         curl -fsSL --retry 3 -o bytesearch.jar \
           "https://github.com/$BYTESEARCH_REPOSITORY/releases/download/$BYTESEARCH_VERSION/bytesearch-$BYTESEARCH_VERSION-all.jar"
         echo "$BYTESEARCH_SHA256  bytesearch.jar" | sha256sum --check
-        # From the base branch: a PR can't silence its own findings.
-        if gh api --method GET -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/bytesearch.json" \
-            -f ref="$PR_BASE_SHA" > repo-bytesearch.json 2>/dev/null; then
-          echo "Using bytesearch.json from $BASE_REF"
-        else
-          rm -f repo-bytesearch.json
-        fi
 
     - name: Check linkage
       if: env.IN_PACK == 'true'
@@ -667,10 +659,10 @@ jobs:
         set -uo pipefail
         echo "FAILURE_DESC=ByteSearch could not run" >> "$GITHUB_ENV"
         cd "$WORK"
+        # The config published with the index is the only one: the same for every repository.
         args=(check-linkage --index index/gtnh.bsindex --target "$MOD_NAME" --new "$NEW_JAR" --config index/bytesearch-gtnh.json
           --fail-on never --format markdown --output report.md --format json --output report.json --format text --output report.txt)
         if [[ -n "${OLD_JAR:-}" ]]; then args+=(--old "$OLD_JAR"); fi
-        if [[ -f repo-bytesearch.json ]]; then args+=(--config repo-bytesearch.json); fi
         if [[ "$BYTESEARCH_MIXINS" == true ]]; then args+=(--mixins); fi
         if [[ "$BYTESEARCH_REFLECTION" == true ]]; then args+=(--reflection); fi
         if [[ "$BYTESEARCH_ANNOTATIONS" == true ]]; then args+=(--annotations); fi
