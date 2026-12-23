@@ -66,6 +66,11 @@ on:
         required: false
         default: false
         type: boolean
+      disable-linkage-check:
+        description: 'Do not run the ByteSearch linkage check against the other mods of the GTNH pack'
+        required: false
+        default: false
+        type: boolean
 
 env:
   ARTIFACT_RETENTION_DAYS: ${{ github.event.repository.private && 5 || 30 }}
@@ -456,61 +461,320 @@ jobs:
         retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
         archive: false
 
+  # ByteSearch linkage check: reports code in the other mods of the GTNH pack that a pull request breaks at runtime
+  # (missing methods, fields or classes, broken mixins, ...), against the latest index of GTNewHorizons/ByteSearch-Index.
+  # Its result is the LinkageCheck commit status. It never fails the workflow (continue-on-error), so the workflows that
+  # wait for "Build and test" to succeed aren't affected by it.
   linkage-check:
     name: Linkage Check
     needs: build-and-test
-    if: vars.BYTESEARCH_LINKAGE_ENABLED == 'true' && github.event_name == 'pull_request' && !github.event.repository.private
+    if: >-
+      vars.BYTESEARCH_LINKAGE_ENABLED == 'true' && !inputs.disable-linkage-check &&
+      github.event_name == 'pull_request' && !github.event.repository.private
     runs-on: ubuntu-26.04
     continue-on-error: true
-    permissions:
-      actions: read
-      contents: read
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Fork PRs get a read-only token: job summary only, no status or comment
+      CAN_PUBLISH: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      BASE_REF: ${{ github.base_ref }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # Mods are named after their repository in the index, as in DreamAssemblerXXL
+      MOD_NAME: ${{ github.event.repository.name }}
+      BUILD_LIBS: ${{ github.repository_id }}-build-libs
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      BYTESEARCH_INDEX_REPOSITORY: GTNewHorizons/ByteSearch-Index
+      BYTESEARCH_REPOSITORY: GTNewHorizons/ByteSearch
+      BYTESEARCH_VERSION: '0.2'
+      BYTESEARCH_SHA256: 5eecd88593aa6d87ebd235057623287b233a35f32d95d32e7c718ab67e5e9615
+      BYTESEARCH_COMMENT: 'true'
+      BYTESEARCH_MIXINS: 'true'
+      BYTESEARCH_REFLECTION: 'true'
+      BYTESEARCH_ANNOTATIONS: 'true'
+      # Minutes to wait for index builds still running, e.g. for a mod release made just before
+      BYTESEARCH_INDEX_WAIT: '20'
+      STATUS_CONTEXT: LinkageCheck
+      REPORT_MARKER: '<!-- bytesearch-report -->'
     steps:
-    - uses: actions/setup-java@v5
+    - name: Mark the check pending
+      run: |
+        set -euo pipefail
+        work="$RUNNER_TEMP/bytesearch"
+        mkdir -p "$work"
+        echo "WORK=$work" >> "$GITHUB_ENV"
+        # The jar the pack uses: the one without a classifier.
+        cat > "$work/lib.sh" << 'EOF'
+        runtime_jar() {
+          local jars
+          mapfile -d '' jars < <(find "$1" -regextype posix-extended -maxdepth 1 -type f -name '*.jar' \
+            ! -name 'shadow-stripped.jar' ! -regex '.*-(dev|dev-preshadow|preshadow|predowngrade|downgraded|slim|sources|api2?|javadoc|processor|forgePatches|tests?)\.jar' -print0)
+          if (( ${#jars[@]} != 1 )); then
+            echo "Expected one jar without a classifier in $(basename "$1"), found: $(ls "$1" | tr '\n' ' ')" >&2
+            return 1
+          fi
+          echo "${jars[0]}"
+        }
+        EOF
+        if [[ "$CAN_PUBLISH" == true ]]; then
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Checking linkage against the latest GTNH index…" -f target_url="$RUN_URL" > /dev/null
+        fi
+
+    - name: Download the PR's jars
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ github.repository_id }}-build-libs
+        path: ${{ runner.temp }}/bytesearch/pr
+
+    - name: Select the PR's jar
+      run: |
+        set -euo pipefail
+        echo "FAILURE_DESC=Could not get the PR's jar" >> "$GITHUB_ENV"
+        source "$WORK/lib.sh"
+        echo "NEW_JAR=$(runtime_jar "$WORK/pr")" >> "$GITHUB_ENV"
+
+    # The baseline (--old) is the jar of the latest successful push build of the base branch: what the PR is merged into.
+    - name: Find the base branch build
+      id: base
+      run: |
+        set -euo pipefail
+        workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)
+        base=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs" \
+          -f branch="$BASE_REF" -f event=push -f status=success -f per_page=1 \
+          --jq '.workflow_runs[0] // empty | "\(.id) \(.head_sha)"')
+        if [[ -n "$base" ]]; then
+          read -r run_id sha <<< "$base"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::No successful push build on $BASE_REF; the version in the index is the baseline."
+        fi
+
+    - name: Restore the base branch jar
+      id: base-cache
+      if: steps.base.outputs.sha != ''
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/bytesearch/base
+        key: bytesearch-base-${{ github.repository_id }}-${{ steps.base.outputs.sha }}
+
+    - name: Download the base branch jar
+      id: base-download
+      if: steps.base.outputs.sha != '' && steps.base-cache.outputs.cache-hit != 'true'
+      env:
+        BASE_RUN_ID: ${{ steps.base.outputs.run_id }}
+      run: |
+        set -euo pipefail
+        source "$WORK/lib.sh"
+        download="$WORK/base-download"
+        if ! gh run download "$BASE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$BUILD_LIBS" --dir "$download"; then
+          echo "::notice::The base branch build's artifact is no longer available; the version in the index is the baseline."
+          exit 0
+        fi
+        if ! jar=$(runtime_jar "$download"); then
+          echo "::notice::No single jar in the base branch build; the version in the index is the baseline."
+          exit 0
+        fi
+        mkdir -p "$WORK/base"
+        mv "$jar" "$WORK/base/"
+        echo "found=true" >> "$GITHUB_OUTPUT"
+
+    # Saved in this PR's cache scope: later pushes to the PR reuse it.
+    - name: Save the base branch jar
+      if: steps.base-download.outputs.found == 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ runner.temp }}/bytesearch/base
+        key: bytesearch-base-${{ github.repository_id }}-${{ steps.base.outputs.sha }}
+
+    - name: Use the base branch jar
+      if: steps.base.outputs.sha != ''
+      env:
+        BASE_SHA: ${{ steps.base.outputs.sha }}
+      run: |
+        set -euo pipefail
+        jar=$(find "$WORK/base" -maxdepth 1 -name '*.jar' 2>/dev/null | sed -n 1p)
+        if [[ -n "$jar" ]]; then
+          echo "OLD_JAR=$jar" >> "$GITHUB_ENV"
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+        fi
+
+    # A mod release made just before this PR was built may still be on its way into the index.
+    - name: Wait for index builds
+      run: |
+        set -uo pipefail
+        deadline=$((SECONDS + BYTESEARCH_INDEX_WAIT * 60))
+        while true; do
+          if ! pending=$(gh api --method GET "repos/$BYTESEARCH_INDEX_REPOSITORY/actions/workflows/rebuild-index.yml/runs" \
+              -f per_page=100 --jq '[.workflow_runs[] | select(.status != "completed")] | length'); then
+            echo "::warning::Couldn't list the index builds; not waiting"
+            break
+          fi
+          (( pending == 0 )) && break
+          if (( SECONDS >= deadline )); then
+            echo "::warning::Index builds still running after $BYTESEARCH_INDEX_WAIT minutes; using the latest index"
+            echo "INDEX_WAIT_TIMED_OUT=true" >> "$GITHUB_ENV"
+            break
+          fi
+          echo "Waiting for $pending index build(s)…"
+          sleep 30
+        done
+
+    - name: Download the index
+      run: |
+        set -euo pipefail
+        echo "FAILURE_DESC=ByteSearch index unavailable" >> "$GITHUB_ENV"
+        tag=$(gh release view --repo "$BYTESEARCH_INDEX_REPOSITORY" --json tagName --jq .tagName)
+        dir="$WORK/index"
+        gh release download "$tag" --repo "$BYTESEARCH_INDEX_REPOSITORY" --dir "$dir" \
+          -p gtnh.bsindex -p gtnh-index.json -p gtnh.metadata.json -p bytesearch-gtnh.json
+        echo "$(jq -r .sha256 "$dir/gtnh-index.json")  $dir/gtnh.bsindex" | sha256sum --check
+        echo "INDEX_TAG=$tag" >> "$GITHUB_ENV"
+        if jq -e --arg mod "$MOD_NAME" 'any(.artifacts[]; .name == $mod)' "$dir/gtnh.metadata.json" > /dev/null; then
+          echo "IN_PACK=true" >> "$GITHUB_ENV"
+        else
+          echo "::notice::$MOD_NAME isn't in the GTNH pack; nothing to check."
+        fi
+
+    - name: Set up Java
+      if: env.IN_PACK == 'true'
+      uses: actions/setup-java@v5
       with:
         distribution: temurin
-        java-version: 25
+        java-version: 26
 
-    - name: Check linkage against the latest GTNH index
-      env:
-        GH_TOKEN: ${{ github.token }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        BUILD_LIBS: ${{ github.repository_id }}-build-libs
-        BYTESEARCH_VERSION: '0.2'
-        BYTESEARCH_SHA256: 5eecd88593aa6d87ebd235057623287b233a35f32d95d32e7c718ab67e5e9615
+    - name: Get ByteSearch and the repository's config
+      if: env.IN_PACK == 'true'
       run: |
-        workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)
-        base=$(gh run list -R "$GITHUB_REPOSITORY" -w "$workflow" --event push --status success --commit "$BASE_SHA" \
-          --branch "$GITHUB_BASE_REF" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-        [[ -n "$base" ]] || { echo "::warning::No successful build for $BASE_SHA"; exit 1; }
-
-        runtime_jar() {
-          gh run download "$1" -R "$GITHUB_REPOSITORY" --name "$BUILD_LIBS" --dir "$2"
-          mapfile -d '' jars < <(find "$2" -regextype posix-extended -maxdepth 1 -type f -name '*.jar' \
-            ! -name 'shadow-stripped.jar' ! -regex '.*-(dev|dev-preshadow|preshadow|predowngrade|downgraded|slim|sources|api2?|javadoc|processor|forgePatches|tests?)\.jar' -print0)
-          [[ ${#jars[@]} == 1 ]] || { echo "::warning::Expected one runtime JAR in $2"; exit 1; }
-          mv "${jars[0]}" "$2.jar"
-        }
-        runtime_jar "$base" old
-        runtime_jar "$GITHUB_RUN_ID" new
-
-        tag=$(gh release view -R GTNewHorizons/ByteSearch-Index --json tagName --jq .tagName)
-        gh release download "$tag" -R GTNewHorizons/ByteSearch-Index -p gtnh.bsindex -p gtnh-index.json -p bytesearch-gtnh.json
-        echo "$(jq -r .sha256 gtnh-index.json)  gtnh.bsindex" | sha256sum --check
+        set -euo pipefail
+        cd "$WORK"
         curl -fsSL --retry 3 -o bytesearch.jar \
-          "https://github.com/GTNewHorizons/ByteSearch/releases/download/$BYTESEARCH_VERSION/bytesearch-$BYTESEARCH_VERSION-all.jar"
+          "https://github.com/$BYTESEARCH_REPOSITORY/releases/download/$BYTESEARCH_VERSION/bytesearch-$BYTESEARCH_VERSION-all.jar"
         echo "$BYTESEARCH_SHA256  bytesearch.jar" | sha256sum --check
-
-        echo "ByteSearch index $tag, base $BASE_SHA" >> "$GITHUB_STEP_SUMMARY"
-        java -jar bytesearch.jar check-linkage --index gtnh.bsindex --target "${GITHUB_REPOSITORY#*/}" \
-          --old old.jar --new new.jar --config bytesearch-gtnh.json --mixins --reflection --annotations \
-          --fail-on error --no-log --format markdown --output report.md
-
-    - name: Summarize linkage
-      if: "!cancelled()"
-      run: |
-        if [[ -s report.md ]]; then
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
+        # From the base branch: a PR can't silence its own findings.
+        if gh api --method GET -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/bytesearch.json" \
+            -f ref="$PR_BASE_SHA" > repo-bytesearch.json 2>/dev/null; then
+          echo "Using bytesearch.json from $BASE_REF"
         else
-          echo "Linkage not evaluated. See the failed step for details." >> "$GITHUB_STEP_SUMMARY"
+          rm -f repo-bytesearch.json
         fi
+
+    - name: Check linkage
+      if: env.IN_PACK == 'true'
+      run: |
+        set -uo pipefail
+        echo "FAILURE_DESC=ByteSearch could not run" >> "$GITHUB_ENV"
+        cd "$WORK"
+        args=(check-linkage --index index/gtnh.bsindex --target "$MOD_NAME" --new "$NEW_JAR" --config index/bytesearch-gtnh.json
+          --fail-on never --no-log --format markdown --output report.md --format json --output report.json --format text --output report.txt)
+        if [[ -n "${OLD_JAR:-}" ]]; then args+=(--old "$OLD_JAR"); fi
+        if [[ -f repo-bytesearch.json ]]; then args+=(--config repo-bytesearch.json); fi
+        if [[ "$BYTESEARCH_MIXINS" == true ]]; then args+=(--mixins); fi
+        if [[ "$BYTESEARCH_REFLECTION" == true ]]; then args+=(--reflection); fi
+        if [[ "$BYTESEARCH_ANNOTATIONS" == true ]]; then args+=(--annotations); fi
+        java -jar bytesearch.jar "${args[@]}"
+
+    - name: Report
+      run: |
+        set -euo pipefail
+        cd "$WORK"
+        plural() { if (( $1 == 1 )); then echo "$1 $2"; else echo "$1 $2s"; fi; }
+        index_url="$GITHUB_SERVER_URL/$BYTESEARCH_INDEX_REPOSITORY/releases/tag/$INDEX_TAG"
+        label=$(jq -r '.label // "GTNH"' index/gtnh-index.json)
+
+        if [[ "${IN_PACK:-}" != true ]]; then
+          echo "\`$MOD_NAME\` isn't in [$label]($index_url), so no other mod of the pack can be broken by it." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$CAN_PUBLISH" == true ]]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=success -f context="$STATUS_CONTEXT" \
+              -f description="Not in the GTNH pack: nothing to check" -f target_url="$RUN_URL" > /dev/null
+          fi
+          exit 0
+        fi
+
+        errors=$(jq '.counts.errors' report.json)
+        warnings=$(jq '.counts.warnings' report.json)
+        mods=$(jq '[.findings[] | select(.severity == "ERROR" and (.preexisting | not) and (.ignored | not)) | .consumerArtifact] | unique | length' report.json)
+        daily_link="[daily build #$(jq -r .daily.runNumber index/gtnh-index.json)]($(jq -r .daily.runUrl index/gtnh-index.json))"
+        newer=$(jq -r '[.artifacts[] | select(.attributes.override == "true") | "\(.name) \(.version)"] | join(", ")' index/gtnh.metadata.json)
+        if [[ -n "${OLD_JAR:-}" ]]; then
+          baseline="the \`$BASE_REF\` build of ${BASE_SHA:0:7}"
+        else
+          baseline="the version in the index (no \`$BASE_REF\` build available)"
+        fi
+        context_line="\`$(basename "$NEW_JAR")\` (${HEAD_SHA:0:7}) checked against [$label]($index_url) ($daily_link), compared with $baseline. [See report]($RUN_URL)"
+        wait_note=""
+        if [[ "${INDEX_WAIT_TIMED_OUT:-}" == true ]]; then
+          wait_note="> Index builds were still running after $BYTESEARCH_INDEX_WAIT minutes, so a mod release made just before may be missing. Re-run the check to use a newer index."
+        fi
+        {
+          cat report.md
+          echo
+          echo "---"
+          echo "$context_line"
+          echo
+          echo "Newer mod releases in the index: ${newer:-none}"
+          if [[ -n "$wait_note" ]]; then echo; echo "$wait_note"; fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        if (( errors > 0 )); then
+          state=failure
+          description="$(plural "$mods" mod) broken: $(plural "$errors" error), $(plural "$warnings" warning)"
+        elif (( warnings > 0 )); then
+          state=success
+          description="Passed with $(plural "$warnings" warning)"
+        else
+          state=success
+          description="No linkage problems"
+        fi
+
+        if [[ "$CAN_PUBLISH" != true ]]; then
+          if (( errors > 0 )); then
+            echo "::error::$description. See the job summary for the report."
+            exit 1
+          fi
+          exit 0
+        fi
+
+        # A short comment only while there are errors: replaced on each push that still has errors (so it shows up as new
+        # in the PR feed), deleted once they're all fixed. The full report is in the workflow run's summary.
+        if [[ "$BYTESEARCH_COMMENT" == true ]]; then
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$REPORT_MARKER\"))) | .id" > old-comments.txt
+          while read -r comment_id; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id"
+          done < old-comments.txt
+          if (( errors > 0 )); then
+            {
+              echo "$REPORT_MARKER"
+              echo "### $STATUS_CONTEXT: :x: $(plural "$errors" error), $(plural "$warnings" warning)"
+              echo
+              echo "$context_line"
+              if [[ -n "$wait_note" ]]; then echo; echo "$wait_note"; fi
+            } > comment.md
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@comment.md > /dev/null
+          fi
+        fi
+
+        gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
+          -f description="$description" -f target_url="$RUN_URL" > /dev/null
+
+    - name: Keep the reports
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ github.repository_id }}-bytesearch-report
+        path: |
+          ${{ runner.temp }}/bytesearch/report.json
+          ${{ runner.temp }}/bytesearch/report.md
+          ${{ runner.temp }}/bytesearch/report.txt
+        retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+        if-no-files-found: ignore
+
+    # Infrastructure problems (no index, unreadable index, download failures) are an error, not a PR failure.
+    - name: Report that the check could not run
+      if: failure() && env.CAN_PUBLISH == 'true'
+      run: |
+        gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=error -f context="$STATUS_CONTEXT" \
+          -f description="${FAILURE_DESC:-The linkage check could not run}" -f target_url="$RUN_URL"
