@@ -463,6 +463,7 @@ jobs:
 
   # ByteSearch linkage check: reports code in the other mods of the GTNH pack that a pull request breaks at runtime
   # (missing methods, fields or classes, broken mixins, ...), against the latest index of GTNewHorizons/ByteSearch-Index.
+  # Only for PRs into the default branch: the pack's builds are made from it.
   # The job fails when the PR adds linkage errors (warnings don't fail it), or the check couldn't run, so it can be a
   # required check; the LinkageCheck commit status says which. It never fails the workflow (continue-on-error), so the workflows that wait
   # for "Build and test" to succeed aren't affected by it.
@@ -471,10 +472,11 @@ jobs:
     needs: build-and-test
     if: >-
       vars.BYTESEARCH_LINKAGE_ENABLED == 'true' && !inputs.disable-linkage-check &&
-      github.event_name == 'pull_request' && !github.event.repository.private
+      github.event_name == 'pull_request' && !github.event.repository.private &&
+      github.base_ref == github.event.repository.default_branch
     runs-on: ubuntu-26.04
     continue-on-error: true
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Fork PRs get a read-only token: job summary only, no status or comment
@@ -493,6 +495,8 @@ jobs:
       BYTESEARCH_MIXINS: 'true'
       BYTESEARCH_REFLECTION: 'true'
       BYTESEARCH_ANNOTATIONS: 'true'
+      # Minutes to wait for builds of the base branch still running, e.g. for a PR merged just before
+      BASE_BUILD_WAIT: '15'
       # Minutes to wait for index builds still running, e.g. for a mod release made just before
       BYTESEARCH_INDEX_WAIT: '5'
       STATUS_CONTEXT: LinkageCheck
@@ -542,21 +546,39 @@ jobs:
         jar=$(runtime_jar "$WORK/pr")
         echo "NEW_JAR=$jar" >> "$GITHUB_ENV"
 
-    # The baseline (--old) is the jar of the latest successful push build of the base branch: what the PR is merged into.
+    # The baseline (--old) is the jar of the latest successful push build of the base branch.
     - name: Find the base branch build
       id: base
       run: |
         set -euo pipefail
         workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)
-        base=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs" \
-          -f branch="$BASE_REF" -f event=push -f status=success -f per_page=1 \
+        # GITHUB_SHA is the PR's merge commit, and its first parent the base commit.
+        merged_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
+        echo "MERGED_SHA=$merged_sha" >> "$GITHUB_ENV"
+        runs="repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs"
+        deadline=$((SECONDS + BASE_BUILD_WAIT * 60))
+        while true; do
+          if ! pending=$(gh api --method GET "$runs" -f branch="$BASE_REF" -f event=push -f per_page=100 \
+              --jq '[.workflow_runs[] | select(.status != "completed")] | length'); then
+            echo "::warning::Couldn't list the $BASE_REF builds; not waiting"
+            break
+          fi
+          (( pending == 0 )) && break
+          if (( SECONDS >= deadline )); then
+            echo "::warning::$BASE_REF builds still running after $BASE_BUILD_WAIT minutes; using the latest successful one"
+            break
+          fi
+          echo "Waiting for $pending $BASE_REF build(s)…"
+          sleep 30
+        done
+        base=$(gh api --method GET "$runs" -f branch="$BASE_REF" -f event=push -f status=success -f per_page=1 \
           --jq '.workflow_runs[0] // empty | "\(.id) \(.head_sha)"')
         if [[ -n "$base" ]]; then
           read -r run_id sha <<< "$base"
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
         else
-          echo "::notice::No successful push build on $BASE_REF; the version in the index is the baseline."
+          echo "::notice::No successful push build of $BASE_REF; the version in the index is the baseline."
         fi
 
     - name: Restore the base branch jar
@@ -707,9 +729,12 @@ jobs:
           baseline="the version in the index (no \`$BASE_REF\` build available)"
         fi
         context_line="\`$(basename "$NEW_JAR")\` (${HEAD_SHA:0:7}) checked against [$label]($index_url) ($daily_link), compared with $baseline. [See report]($RUN_URL)"
-        wait_note=""
+        notes=""
+        if [[ -n "${OLD_JAR:-}" && "$BASE_SHA" != "$MERGED_SHA" ]]; then
+          notes+=$'\n'"> This build includes \`$BASE_REF\` up to ${MERGED_SHA:0:7}, but the latest successful \`$BASE_REF\` build is of ${BASE_SHA:0:7}, so problems from the commits in between may be reported too."$'\n'
+        fi
         if [[ "${INDEX_WAIT_TIMED_OUT:-}" == true ]]; then
-          wait_note="> Index builds were still running after $BYTESEARCH_INDEX_WAIT minutes, so a mod release made just before may be missing. Re-run the check to use a newer index."
+          notes+=$'\n'"> Index builds were still running after $BYTESEARCH_INDEX_WAIT minutes, so a mod release made just before may be missing. Re-run the check to use a newer index."$'\n'
         fi
         {
           cat report.md
@@ -718,7 +743,7 @@ jobs:
           echo "$context_line"
           echo
           echo "Newer mod releases in the index: ${newer:-none}"
-          if [[ -n "$wait_note" ]]; then echo; echo "$wait_note"; fi
+          echo "$notes"
         } >> "$GITHUB_STEP_SUMMARY"
 
         if (( errors > 0 )); then
@@ -758,7 +783,7 @@ jobs:
               echo "### $STATUS_CONTEXT: $icon $(plural "$errors" error), $(plural "$warnings" warning)"
               echo
               echo "$context_line"
-              if [[ -n "$wait_note" ]]; then echo; echo "$wait_note"; fi
+              echo "$notes"
             } > comment.md
             gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@comment.md > /dev/null ||
               echo "::warning::Couldn't post the linkage comment"
