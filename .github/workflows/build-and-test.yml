@@ -461,12 +461,8 @@ jobs:
         retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
         archive: false
 
-  # ByteSearch linkage check: reports code in the other mods of the GTNH pack that a pull request breaks at runtime
-  # (missing methods, fields or classes, broken mixins, ...), against the latest index of GTNewHorizons/ByteSearch-Index.
-  # Only for PRs into the default branch: the pack's builds are made from it.
-  # The job fails when the PR adds linkage errors (warnings don't fail it), or the check couldn't run, so it can be a
-  # required check; the LinkageCheck commit status says which. It never fails the workflow (continue-on-error), so the workflows that wait
-  # for "Build and test" to succeed aren't affected by it.
+  # Finds code in the other mods of the GTNH pack that the PR would break at runtime.
+  # continue-on-error: linkage errors fail this job, but not the workflows that need "Build and test" to succeed.
   linkage-check:
     name: Linkage Check
     needs: build-and-test
