@@ -479,7 +479,6 @@ jobs:
       pull-requests: write
       statuses: write
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Fork PRs get a read-only token: job summary only, no status or comment
       CAN_PUBLISH: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -504,6 +503,8 @@ jobs:
       REPORT_MARKER: '<!-- bytesearch-report -->'
     steps:
     - name: Mark the check pending
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -euo pipefail
         work="$RUNNER_TEMP/bytesearch"
@@ -550,6 +551,8 @@ jobs:
     # The baseline (--old) is the jar of the latest successful push build of the base branch.
     - name: Find the base branch build
       id: base
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -euo pipefail
         workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)
@@ -594,6 +597,7 @@ jobs:
       id: base-download
       if: steps.base.outputs.sha != '' && steps.base-cache.outputs.cache-hit != 'true'
       env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         BASE_RUN_ID: ${{ steps.base.outputs.run_id }}
       run: |
         set -euo pipefail
@@ -635,6 +639,8 @@ jobs:
 
     # A mod release made just before this PR was built may still be on its way into the index.
     - name: Wait for index builds
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -uo pipefail
         deadline=$((SECONDS + BYTESEARCH_INDEX_WAIT * 60))
@@ -656,6 +662,8 @@ jobs:
 
     - name: Download the index
       id: index
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -euo pipefail
         tag=$(gh release view --repo "$BYTESEARCH_INDEX_REPOSITORY" --json tagName --jq .tagName)
@@ -710,6 +718,8 @@ jobs:
 
     - name: Report
       id: report
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -euo pipefail
         cd "$WORK"
@@ -821,6 +831,7 @@ jobs:
     - name: Report that the check could not run
       if: (failure() || cancelled()) && env.CAN_PUBLISH == 'true' && steps.report.outcome != 'success'
       env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         JOB_STATUS: ${{ job.status }}
         STEPS: ${{ toJSON(steps) }}
       run: |
