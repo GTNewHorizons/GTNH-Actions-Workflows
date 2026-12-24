@@ -740,6 +740,12 @@ jobs:
           exit 0
         fi
 
+        # Bash would count an empty or non-numeric value as zero errors, and pass the check.
+        if ! jq -e '(.findings | type == "array") and
+            ([.counts | .errors, .warnings | type == "number" and (tostring | test("^[0-9]+$"))] | all)' report.json > /dev/null; then
+          echo "::error::ByteSearch's report.json is missing or malformed"
+          exit 1
+        fi
         errors=$(jq '.counts.errors' report.json)
         warnings=$(jq '.counts.warnings' report.json)
         mods=$(jq '[.findings[] | select(.severity == "ERROR" and (.preexisting | not) and (.ignored | not)) | .consumerArtifact] | unique | length' report.json)
