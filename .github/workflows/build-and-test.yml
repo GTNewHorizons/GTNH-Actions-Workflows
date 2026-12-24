@@ -510,17 +510,21 @@ jobs:
         work="$RUNNER_TEMP/bytesearch"
         mkdir -p "$work"
         echo "WORK=$work" >> "$GITHUB_ENV"
-        # The jar the pack uses: the one without a classifier.
+        # Moves the jar the pack uses, the one without a classifier, from $1 to $2 and prints its new path.
+        # The PR controls the file name: a line break in it could set any variable through GITHUB_ENV.
         cat > "$work/lib.sh" << 'EOF'
         runtime_jar() {
-          local jars
+          local jars name
           mapfile -d '' jars < <(find "$1" -regextype posix-extended -maxdepth 1 -type f -name '*.jar' \
             ! -name 'shadow-stripped.jar' ! -regex '.*-(dev|dev-preshadow|preshadow|predowngrade|downgraded|slim|sources|api2?|javadoc|processor|forgePatches|tests?)\.jar' -print0)
           if (( ${#jars[@]} != 1 )); then
             echo "Expected one jar without a classifier in $(basename "$1"), found: $(ls "$1" | tr '\n' ' ')" >&2
             return 1
           fi
-          echo "${jars[0]}"
+          name=${jars[0]##*/}
+          name=${name//[^A-Za-z0-9._+-]/_}
+          mkdir -p "$2" && mv "${jars[0]}" "$2/$name" || return 1
+          echo "$2/$name"
         }
         # Never fails: the token can be read-only even when CAN_PUBLISH is true, e.g. for Dependabot PRs.
         post_status() {
@@ -545,7 +549,7 @@ jobs:
       run: |
         set -euo pipefail
         source "$WORK/lib.sh"
-        jar=$(runtime_jar "$WORK/pr")
+        jar=$(runtime_jar "$WORK/pr" "$WORK/new")
         echo "NEW_JAR=$jar" >> "$GITHUB_ENV"
 
     # The baseline (--old) is the jar of the latest successful push build of the base branch.
@@ -607,12 +611,10 @@ jobs:
           echo "::notice::The base branch build's artifact is no longer available; the version in the index is the baseline."
           exit 0
         fi
-        if ! jar=$(runtime_jar "$download"); then
+        if ! runtime_jar "$download" "$WORK/base" > /dev/null; then
           echo "::notice::No single jar in the base branch build; the version in the index is the baseline."
           exit 0
         fi
-        mkdir -p "$WORK/base"
-        mv "$jar" "$WORK/base/"
         echo "found=true" >> "$GITHUB_OUTPUT"
 
     # Saved in this PR's cache scope: later pushes to the PR reuse it.
