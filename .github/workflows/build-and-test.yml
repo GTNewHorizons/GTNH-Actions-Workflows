@@ -495,7 +495,7 @@ jobs:
       BYTESEARCH_MIXINS: 'true'
       BYTESEARCH_REFLECTION: 'true'
       BYTESEARCH_ANNOTATIONS: 'true'
-      # Minutes to wait for builds of the base branch still running, e.g. for a PR merged just before
+      # Minutes to wait for the base commit's build if it's still running, e.g. for a PR merged just before
       BASE_BUILD_WAIT: '15'
       # Minutes to wait for index builds still running, e.g. for a mod release made just before
       BYTESEARCH_INDEX_WAIT: '5'
@@ -552,7 +552,8 @@ jobs:
         jar=$(runtime_jar "$WORK/pr" "$WORK/new")
         echo "NEW_JAR=$jar" >> "$GITHUB_ENV"
 
-    # The baseline (--old) is the jar of the latest successful push build of the base branch.
+    # The baseline (--old) is the jar of the base commit the PR was merged into, or of its closest ancestor with a
+    # successful build. A newer build would make base branch changes this build doesn't have look like removals.
     - name: Find the base branch build
       id: base
       env:
@@ -566,27 +567,30 @@ jobs:
         runs="repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs"
         deadline=$((SECONDS + BASE_BUILD_WAIT * 60))
         while true; do
-          if ! pending=$(gh api --method GET "$runs" -f branch="$BASE_REF" -f event=push -f per_page=100 \
+          if ! pending=$(gh api --method GET "$runs" -f branch="$BASE_REF" -f event=push -f head_sha="$merged_sha" \
               --jq '[.workflow_runs[] | select(.status != "completed")] | length'); then
-            echo "::warning::Couldn't list the $BASE_REF builds; not waiting"
+            echo "::warning::Couldn't list the builds of ${merged_sha:0:7}; not waiting"
             break
           fi
           (( pending == 0 )) && break
           if (( SECONDS >= deadline )); then
-            echo "::warning::$BASE_REF builds still running after $BASE_BUILD_WAIT minutes; using the latest successful one"
+            echo "::warning::The $BASE_REF build of ${merged_sha:0:7} is still running after $BASE_BUILD_WAIT minutes; using an earlier one"
             break
           fi
-          echo "Waiting for $pending $BASE_REF build(s)…"
+          echo "Waiting for the $BASE_REF build of ${merged_sha:0:7}…"
           sleep 30
         done
-        base=$(gh api --method GET "$runs" -f branch="$BASE_REF" -f event=push -f status=success -f per_page=1 \
-          --jq '.workflow_runs[0] // empty | "\(.id) \(.head_sha)"')
+        builds=$(gh api --method GET "$runs" -f branch="$BASE_REF" -f event=push -f status=success -f per_page=100 \
+          --jq '.workflow_runs[] | "\(.head_sha) \(.id)"')
+        history=$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits" -f sha="$merged_sha" -f per_page=100 --jq '.[].sha')
+        base=$(awk 'NR == FNR { if (!($1 in run)) run[$1] = $2; next } $1 in run { print run[$1], $1; exit }' \
+          <(echo "$builds") <(echo "$history"))
         if [[ -n "$base" ]]; then
           read -r run_id sha <<< "$base"
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
         else
-          echo "::notice::No successful push build of $BASE_REF; the version in the index is the baseline."
+          echo "::notice::No successful push build of $BASE_REF at or before ${merged_sha:0:7}; the version in the index is the baseline."
         fi
 
     - name: Restore the base branch jar
@@ -749,7 +753,7 @@ jobs:
         context_line="\`$(basename "$NEW_JAR")\` (${HEAD_SHA:0:7}) checked against [$label]($index_url) ($daily_link), compared with $baseline. [See report]($RUN_URL)"
         notes=""
         if [[ -n "${OLD_JAR:-}" && "$BASE_SHA" != "$MERGED_SHA" ]]; then
-          notes+=$'\n'"> This build includes \`$BASE_REF\` up to ${MERGED_SHA:0:7}, but the latest successful \`$BASE_REF\` build is of ${BASE_SHA:0:7}, so problems from the commits in between may be reported too."$'\n'
+          notes+=$'\n'"> This build includes \`$BASE_REF\` up to ${MERGED_SHA:0:7}, but the closest successful build is of ${BASE_SHA:0:7}, so problems from the commits in between may be reported too."$'\n'
         fi
         if [[ "${INDEX_WAIT_TIMED_OUT:-}" == true ]]; then
           notes+=$'\n'"> Index builds were still running after $BYTESEARCH_INDEX_WAIT minutes, so a mod release made just before may be missing. Re-run the check to use a newer index."$'\n'
