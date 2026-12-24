@@ -862,3 +862,30 @@ jobs:
         fi
         source "$WORK/lib.sh"
         post_status error "$description"
+
+  # The linkage-check job can't clear its own pending status if its runner dies or its last API call fails.
+  linkage-check-status:
+    name: Linkage Check Status
+    needs: linkage-check
+    if: >-
+      always() && needs.linkage-check.result != 'skipped' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    continue-on-error: true
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+    - name: Clear a leftover pending status
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        STATUS_CONTEXT: LinkageCheck
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        state=$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status" -f per_page=100 \
+          --jq ".statuses[] | select(.context == \"$STATUS_CONTEXT\") | .state")
+        if [[ "$state" == pending ]]; then
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=error -f context="$STATUS_CONTEXT" \
+            -f description="The linkage check didn't report a result" -f target_url="$RUN_URL" > /dev/null
+        fi
