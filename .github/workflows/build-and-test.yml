@@ -473,6 +473,11 @@ jobs:
     runs-on: ubuntu-26.04
     continue-on-error: true
     timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      statuses: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Fork PRs get a read-only token: job summary only, no status or comment
