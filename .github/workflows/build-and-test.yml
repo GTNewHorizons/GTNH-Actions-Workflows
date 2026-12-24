@@ -466,8 +466,9 @@ jobs:
   linkage-check:
     name: Linkage Check
     needs: build-and-test
+    # Compared to 'false' because vars are empty in runs triggered by fork PRs
     if: >-
-      vars.BYTESEARCH_LINKAGE_ENABLED == 'true' && !inputs.disable-linkage-check &&
+      vars.BYTESEARCH_LINKAGE_ENABLED != 'false' && !inputs.disable-linkage-check &&
       github.event_name == 'pull_request' && !github.event.repository.private &&
       github.base_ref == github.event.repository.default_branch
     runs-on: ubuntu-26.04
