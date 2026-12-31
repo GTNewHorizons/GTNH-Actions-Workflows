@@ -538,6 +538,8 @@ jobs:
           fi
 
           echo "Could not get a single verified runtime jar from the individual artifacts of build $run" >&2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" \
+            --jq '.artifacts[] | "  \(.name | gsub("[^A-Za-z0-9._+-]"; "_")) expired=\(.expired)"' >&2 || true
           return 1
         }
         # Never fails: the token can be read-only even when CAN_PUBLISH is true, e.g. for Dependabot PRs.
