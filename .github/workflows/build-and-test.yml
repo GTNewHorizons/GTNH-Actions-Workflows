@@ -523,6 +523,7 @@ jobs:
               jq -er --arg excluded "^$excluded$" '
                 select(.total_count == (.artifacts | length))
                 | [.artifacts[] | select(.name | endswith(".jar"))]
+                | group_by(.name) | map(max_by([.created_at, .id]))
                 | select(length < 10)
                 | map(select(.name | test($excluded) | not))
                 | select(length == 1) | .[0] | select(.expired == false and .digest)
