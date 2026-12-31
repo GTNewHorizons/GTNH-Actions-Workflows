@@ -529,7 +529,8 @@ jobs:
                 | [.id, .digest, (.name | gsub("[^A-Za-z0-9._+-]"; "_"))] | @tsv'); then
             read -r id digest name <<< "$artifact"
             # These artifacts use archive: false. gh run download would unpack the jar itself.
-            if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$dir.part" &&
+            if curl -fsSL --retry 3 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" -o "$dir.part" \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" &&
                 echo "${digest#sha256:}  $dir.part" | sha256sum --check --status; then
               mv "$dir.part" "$dir/$name" || return 1
               echo "$dir/$name"
