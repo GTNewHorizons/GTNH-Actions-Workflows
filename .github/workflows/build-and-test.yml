@@ -469,7 +469,7 @@ jobs:
     # Compared to 'false' because vars are empty in runs triggered by fork PRs
     if: >-
       vars.BYTESEARCH_LINKAGE_ENABLED != 'false' && !inputs.disable-linkage-check &&
-      github.event_name == 'pull_request' && !github.event.repository.private &&
+      github.event_name == 'pull_request' &&
       github.base_ref == github.event.repository.default_branch
     runs-on: ubuntu-26.04
     continue-on-error: true
@@ -486,7 +486,6 @@ jobs:
       BASE_REF: ${{ github.base_ref }}
       # Mods are named after their repository in the index, as in DreamAssemblerXXL
       MOD_NAME: ${{ github.event.repository.name }}
-      BUILD_LIBS: ${{ github.repository_id }}-build-libs
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       BYTESEARCH_INDEX_REPOSITORY: GTNewHorizons/ByteSearch-Index
       BYTESEARCH_REPOSITORY: GTNewHorizons/ByteSearch
@@ -511,21 +510,39 @@ jobs:
         work="$RUNNER_TEMP/bytesearch"
         mkdir -p "$work"
         echo "WORK=$work" >> "$GITHUB_ENV"
-        # Moves the jar the pack uses, the one without a classifier, from $1 to $2 and prints its new path.
-        # The PR controls the file name: a line break in it could set any variable through GITHUB_ENV.
+        # Download the one jar without a classifier. The PR controls its name, so sanitize it before
+        # using it as a path or writing it to GITHUB_ENV.
         cat > "$work/lib.sh" << 'EOF'
-        runtime_jar() {
-          local jars name
-          mapfile -d '' jars < <(find "$1" -regextype posix-extended -maxdepth 1 -type f -name '*.jar' \
-            ! -name 'shadow-stripped.jar' ! -regex '.*-(dev|dev-preshadow|preshadow|predowngrade|downgraded|slim|sources|api2?|javadoc|processor|forgePatches|tests?)\.jar' -print0)
-          if (( ${#jars[@]} != 1 )); then
-            echo "Expected one jar without a classifier in $(basename "$1"), found: $(ls "$1" | tr '\n' ' ')" >&2
-            return 1
+        download_runtime_jar() {
+          local run=$1 dir=$2 artifact id digest name
+          local excluded='(shadow-stripped|.*-(dev|dev-preshadow|preshadow|predowngrade|downgraded|slim|sources|api2?|javadoc|processor|forgePatches|tests?))\.jar'
+          mkdir -p "$dir" || return 1
+
+          # Only the first ten jars are uploaded individually. At the limit the list may be incomplete.
+          if artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" |
+              jq -er --arg excluded "^$excluded$" '
+                select(.total_count == (.artifacts | length))
+                | [.artifacts[] | select(.name | endswith(".jar"))]
+                | group_by(.name) | map(max_by([.created_at, .id]))
+                | select(length < 10)
+                | map(select(.name | test($excluded) | not))
+                | select(length == 1) | .[0] | select(.expired == false and .digest)
+                | [.id, .digest, (.name | gsub("[^A-Za-z0-9._+-]"; "_"))] | @tsv'); then
+            read -r id digest name <<< "$artifact"
+            # These artifacts use archive: false. gh run download would unpack the jar itself.
+            if curl -fsSL --retry 3 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" -o "$dir.part" \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" &&
+                echo "${digest#sha256:}  $dir.part" | sha256sum --check --status; then
+              mv "$dir.part" "$dir/$name" || return 1
+              echo "$dir/$name"
+              return 0
+            fi
           fi
-          name=${jars[0]##*/}
-          name=${name//[^A-Za-z0-9._+-]/_}
-          mkdir -p "$2" && mv "${jars[0]}" "$2/$name" || return 1
-          echo "$2/$name"
+
+          echo "Could not get a single verified runtime jar from the individual artifacts of build $run" >&2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" \
+            --jq '.artifacts[] | "  \(.name | gsub("[^A-Za-z0-9._+-]"; "_")) expired=\(.expired)"' >&2 || true
+          return 1
         }
         # Never fails: the token can be read-only even when CAN_PUBLISH is true, e.g. for Dependabot PRs.
         post_status() {
@@ -538,19 +555,14 @@ jobs:
         source "$work/lib.sh"
         post_status pending "Checking linkage against the latest GTNH index…"
 
-    - name: Download the PR's jars
+    - name: Download the PR's jar
       id: pr-artifact
-      uses: actions/download-artifact@v8
-      with:
-        name: ${{ github.repository_id }}-build-libs
-        path: ${{ runner.temp }}/bytesearch/pr
-
-    - name: Select the PR's jar
-      id: pr-jar
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -euo pipefail
         source "$WORK/lib.sh"
-        jar=$(runtime_jar "$WORK/pr" "$WORK/new")
+        jar=$(download_runtime_jar "$GITHUB_RUN_ID" "$WORK/new")
         echo "NEW_JAR=$jar" >> "$GITHUB_ENV"
 
     # The baseline (--old) is the jar of the base commit the PR was merged into, or of its closest ancestor with a
@@ -594,54 +606,21 @@ jobs:
           echo "::notice::No successful push build of $BASE_REF at or before ${merged_sha:0:7}; the version in the index is the baseline."
         fi
 
-    - name: Restore the base branch jar
-      id: base-cache
-      if: steps.base.outputs.sha != ''
-      uses: actions/cache/restore@v5
-      with:
-        path: ${{ runner.temp }}/bytesearch/base
-        key: bytesearch-base-${{ github.repository_id }}-${{ steps.base.outputs.sha }}
-
     - name: Download the base branch jar
       id: base-download
-      if: steps.base.outputs.sha != '' && steps.base-cache.outputs.cache-hit != 'true'
+      if: steps.base.outputs.sha != ''
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         BASE_RUN_ID: ${{ steps.base.outputs.run_id }}
-      run: |
-        set -euo pipefail
-        source "$WORK/lib.sh"
-        download="$WORK/base-download"
-        if ! gh run download "$BASE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$BUILD_LIBS" --dir "$download"; then
-          echo "::notice::The base branch build's artifact is no longer available; the version in the index is the baseline."
-          exit 0
-        fi
-        if ! runtime_jar "$download" "$WORK/base" > /dev/null; then
-          echo "::notice::No single jar in the base branch build; the version in the index is the baseline."
-          exit 0
-        fi
-        echo "found=true" >> "$GITHUB_OUTPUT"
-
-    # Saved in this PR's cache scope: later pushes to the PR reuse it.
-    - name: Save the base branch jar
-      if: steps.base-download.outputs.found == 'true'
-      uses: actions/cache/save@v5
-      with:
-        path: ${{ runner.temp }}/bytesearch/base
-        key: bytesearch-base-${{ github.repository_id }}-${{ steps.base.outputs.sha }}
-
-    - name: Use the base branch jar
-      id: base-jar
-      if: steps.base.outputs.sha != ''
-      env:
         BASE_SHA: ${{ steps.base.outputs.sha }}
       run: |
         set -euo pipefail
-        mkdir -p "$WORK/base"
-        jar=$(find "$WORK/base" -maxdepth 1 -name '*.jar' 2>/dev/null | sed -n 1p)
-        if [[ -n "$jar" ]]; then
+        source "$WORK/lib.sh"
+        if jar=$(download_runtime_jar "$BASE_RUN_ID" "$WORK/base"); then
           echo "OLD_JAR=$jar" >> "$GITHUB_ENV"
           echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+        else
+          echo "::notice::No single jar available from the base branch build; the version in the index is the baseline."
         fi
 
     # A mod release made just before this PR was built may still be on its way into the index.
@@ -850,8 +829,8 @@ jobs:
       run: |
         failed=$(jq -r '[to_entries[] | select(.value.outcome == "failure") | .key][0] // empty' <<< "$STEPS")
         case "$failed" in
-          pr-artifact|pr-jar) description="Could not get the PR's jar" ;;
-          base|base-download|base-jar) description="Could not get the base branch jar" ;;
+          pr-artifact) description="Could not get the PR's jar" ;;
+          base|base-download) description="Could not get the base branch jar" ;;
           index) description="ByteSearch index unavailable" ;;
           java|bytesearch) description="Could not set up ByteSearch" ;;
           check) description="ByteSearch could not run" ;;
